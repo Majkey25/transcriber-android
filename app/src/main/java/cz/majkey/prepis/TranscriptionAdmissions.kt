@@ -99,7 +99,7 @@ internal class TranscriptionAdmissions(private val context: Context) {
             }
             database.insertOrThrow("migration", null, ContentValues().apply {
                 put("id", 1)
-                put("pending", if (FolderStore(context).load() != null || history) 1 else 0)
+                put("pending", if (FolderStore(context).hasSelectionHistory() || history) 1 else 0)
             })
         }
 

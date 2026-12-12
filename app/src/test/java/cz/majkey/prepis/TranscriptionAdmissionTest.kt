@@ -266,7 +266,7 @@ class TranscriptionAdmissionTest {
         assertTrue(manager.getWorkInfosByTag(recording.admissionTag(profile)).get().isEmpty())
         assertTrue(TranscriptionAdmissions(context).contains(latest, profile))
         assertEquals(RecordingStatus.NOT_QUEUED,
-            latest.toRow(emptyList(), emptyList(), profile, CloudProvider.entries.toSet(), false, false).status)
+            latest.toRow(emptyList(), profile, CloudProvider.entries.toSet(), false, false).status)
         if (profile.model.isLocal) TranscriptionQueue(context).enqueue(latest, profile)
         else CloudTranscriptionQueue(context).enqueue(latest, profile, userConfirmed = true)
         assertEquals(1, manager.getWorkInfosByTag(tag).get().size)

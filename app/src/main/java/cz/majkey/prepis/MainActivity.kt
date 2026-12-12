@@ -74,6 +74,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import java.io.IOException
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
@@ -167,13 +168,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _configuredProviders,
     ) { files, localWork, cloudWork, profile, configured ->
         withContext(Dispatchers.IO) {
-            val transcriptKeys = if (files.isEmpty()) emptySet() else transcripts.keysWithTranscripts()
-            files.map { recording ->
-                recording.toRow(
-                    localWork, cloudWork, profile, configured, recording.key in transcriptKeys,
-                    transcripts.exists(recording.key, profile),
-                )
-            }
+            files.recordingRows(localWork, cloudWork, profile, configured, transcripts)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
@@ -225,6 +220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val uri = folders.load()
             _folderUri.value = uri
             if (uri == null) {
+                dismissCloudConfirmation()
                 recordings.value = emptyList()
                 _loading.value = false
                 return@launch
@@ -235,6 +231,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val files = withContext(Dispatchers.IO) { scanner.scan(uri) }
                 recordings.value = files
+                _cloudConfirmation.value = _cloudConfirmation.value?.takeIf {
+                    it.isCurrent(files, _configuredProviders.value)
+                }
                 reportQueueCapacity {
                     withTranscriptionAdmission { admissions.baseline(files) }
                     enqueueMissing(files)
@@ -252,6 +251,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: Exception) {
                 _folderError.value = app.getString(R.string.folder_read_failed)
             } finally {
+                if (_folderError.value != null) dismissCloudConfirmation()
                 _loading.value = false
             }
         }
@@ -269,8 +269,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reportQueueCapacity {
                 if (profile.model.isLocal) {
                     queue.enqueue(recording, profile)
-                } else if (profile.model.provider in _configuredProviders.value) {
-                    _cloudConfirmation.value = CloudConfirmation(recording, profile)
+                } else {
+                    _cloudConfirmation.value = CloudConfirmation(recording, profile).takeIf {
+                        it.isCurrent(recordings.value, _configuredProviders.value)
+                    }
                 }
             }
         }
@@ -363,8 +365,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _settingsMessage.value = null
     }
 
-    suspend fun readTranscripts(key: String): Map<TranscriptionProfile, String> =
-        withContext(Dispatchers.IO) { transcripts.readAll(key) }
+    internal suspend fun readSelection(
+        key: String,
+        preferred: TranscriptionProfile,
+        default: TranscriptionProfile,
+    ): TranscriptSelection? = withContext(Dispatchers.IO) {
+        transcripts.readSelection(key, preferred, default)
+    }
 
     private suspend fun enqueueMissing(files: List<Recording>) {
         val profile = _profile.value
@@ -385,9 +392,49 @@ internal fun List<WorkInfo>.latestFinished(): WorkInfo? = asReversed().filter { 
             ?.removePrefix(ENQUEUED_TAG_PREFIX)?.toLongOrNull() ?: 0L
     }
 
-internal fun Recording.toRow(
+private fun TranscriptionProfile.workTag(key: String) = if (model.isLocal) {
+    TranscriptionWorker.recordingTag(key, this)
+} else {
+    CloudTranscriptionWorker.recordingTag(key, this)
+}
+
+internal fun Recording.workForAllProfiles(local: List<WorkInfo>, cloud: List<WorkInfo>): List<WorkInfo> {
+    if (local.isEmpty() && cloud.isEmpty()) return emptyList()
+    val tags = TranscriptionProfile.ALL.mapTo(hashSetOf()) { it.workTag(key) }
+    return (local.asSequence() + cloud.asSequence()).filter { it.tags.any(tags::contains) }.toList()
+}
+
+internal fun List<Recording>.recordingRows(
     localWork: List<WorkInfo>,
     cloudWork: List<WorkInfo>,
+    profile: TranscriptionProfile,
+    configured: Set<CloudProvider>,
+    transcripts: TranscriptStore,
+): List<RecordingRow> {
+    if (isEmpty()) return emptyList()
+    val work = if (profile.model.isLocal) localWork else cloudWork
+    // Keep retries in WorkManager order. Its other tags are shared across many recordings.
+    val byTag = if (work.isEmpty()) emptyMap() else associate { profile.workTag(it.key) to mutableListOf<WorkInfo>() }
+    for (job in work) {
+        for (tag in job.tags) byTag[tag]?.add(job)
+    }
+    val saved = transcripts.keysWithTranscripts(profile)
+    return map { recording ->
+        val tagged = if (byTag.isEmpty()) emptyList() else byTag.getValue(profile.workTag(recording.key))
+        recording.toRow(
+            tagged, profile, configured,
+            hasTranscript = saved?.all?.contains(recording.key) == true,
+            hasProfileTranscript = saved?.selected?.contains(recording.key) ?: transcripts.exists(recording.key, profile),
+        )
+    }
+}
+
+private fun List<WorkInfo>.activeWork(): WorkInfo? =
+    lastOrNull { it.state == WorkInfo.State.RUNNING }
+        ?: lastOrNull { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }
+
+internal fun Recording.toRow(
+    tagged: List<WorkInfo>,
     profile: TranscriptionProfile,
     configured: Set<CloudProvider>,
     hasTranscript: Boolean,
@@ -395,13 +442,7 @@ internal fun Recording.toRow(
 ): RecordingRow {
     val hasSavedTranscript = hasTranscript || hasProfileTranscript
     val provider = profile.model.provider
-    val tagged = if (profile.model.isLocal) {
-        localWork.filter { TranscriptionWorker.recordingTag(key, profile) in it.tags }
-    } else {
-        cloudWork.filter { CloudTranscriptionWorker.recordingTag(key, profile) in it.tags }
-    }
-    val active = tagged.lastOrNull { it.state == WorkInfo.State.RUNNING } ?:
-        tagged.lastOrNull { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.BLOCKED }
+    val active = tagged.activeWork()
     if (active != null) {
         return RecordingRow(
             this,
@@ -439,7 +480,11 @@ data class RecordingRow(
     val hasTranscript: Boolean = false,
 )
 
-data class CloudConfirmation(val recording: Recording, val profile: TranscriptionProfile)
+data class CloudConfirmation(val recording: Recording, val profile: TranscriptionProfile) {
+    // A rename leaves the recording key unchanged but changes the filename sent to the provider.
+    internal fun isCurrent(files: List<Recording>, configured: Set<CloudProvider>): Boolean =
+        profile.model.provider in configured && recording in files
+}
 
 enum class RecordingStatus {
     WAITING,
@@ -494,7 +539,7 @@ private fun TranscriberApp(model: MainViewModel) {
             configuredProviders = configuredProviders,
             localWorkInfos = localWorkInfos,
             cloudWorkInfos = cloudWorkInfos,
-            readTranscripts = model::readTranscripts,
+            readSelection = model::readSelection,
             onBack = { selectedKey = null },
             onRetranscribe = {
                 model.enqueue(selected.recording)
@@ -551,23 +596,32 @@ private fun TranscriberApp(model: MainViewModel) {
         )
     }
     cloudConfirmation?.let { confirmation ->
-        AlertDialog(
-            onDismissRequest = model::dismissCloudConfirmation,
-            title = { Text(stringResource(R.string.cloud_confirm_title)) },
-            text = {
-                Text(stringResource(R.string.cloud_confirm_body, confirmation.recording.name,
-                    stringResource(confirmation.profile.model.nameResource())))
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    model.confirmCloudTranscription(confirmation.recording, confirmation.profile)
-                }) { Text(stringResource(R.string.cloud_confirm_action)) }
-            },
-            dismissButton = {
-                TextButton(onClick = model::dismissCloudConfirmation) { Text(stringResource(R.string.cancel)) }
-            },
-        )
+        ConfirmUpload(confirmation, model::dismissCloudConfirmation) {
+            if (model.cloudConfirmation.value == confirmation) {
+                model.confirmCloudTranscription(confirmation.recording, confirmation.profile)
+            }
+        }
     }
+}
+
+@Composable
+private fun ConfirmUpload(confirmation: CloudConfirmation, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.cloud_confirm_title)) },
+        text = {
+            Text(
+                stringResource(R.string.cloud_confirm_body, confirmation.recording.name, sourceName(confirmation.profile)),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text(stringResource(R.string.cloud_confirm_action)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        },
+    )
 }
 
 @Composable
@@ -702,13 +756,13 @@ private fun RecordingItem(row: RecordingRow, onRecording: (RecordingRow) -> Unit
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TranscriptScreen(
+internal fun TranscriptScreen(
     row: RecordingRow,
     selectedProfile: TranscriptionProfile,
     configuredProviders: Set<CloudProvider>,
     localWorkInfos: List<WorkInfo>,
     cloudWorkInfos: List<WorkInfo>,
-    readTranscripts: suspend (String) -> Map<TranscriptionProfile, String>,
+    readSelection: suspend (String, TranscriptionProfile, TranscriptionProfile) -> TranscriptSelection?,
     onBack: () -> Unit,
     onRetranscribe: () -> Unit,
     onTranscribe: (TranscriptionProfile) -> Unit,
@@ -716,41 +770,42 @@ private fun TranscriptScreen(
     val context = LocalContext.current
     var menuOpen by remember { mutableStateOf(false) }
     var sourceMenuOpen by remember { mutableStateOf(false) }
-    var languageDialogOpen by remember { mutableStateOf(false) }
-    var cloudDialogOpen by remember { mutableStateOf(false) }
-    var transcripts by remember(row.recording.key) {
-        mutableStateOf<Map<TranscriptionProfile, String>>(emptyMap())
+    var languageDialogOpen by remember(row.recording, selectedProfile, configuredProviders) { mutableStateOf(false) }
+    var cloudDialogOpen by remember(row.recording, selectedProfile, configuredProviders) { mutableStateOf(false) }
+    var pendingUpload by remember(row.recording, selectedProfile, configuredProviders) {
+        mutableStateOf<CloudConfirmation?>(null)
     }
-    var selectedProfileId by rememberSaveable(row.recording.key) { mutableStateOf(selectedProfile.id) }
-    var requestedProfile by remember(row.recording.key) { mutableStateOf<TranscriptionProfile?>(null) }
+    var selection by remember(row.recording.key) { mutableStateOf<TranscriptSelection?>(null) }
+    // Browsing another saved version must not discard the result or error of a pending request.
+    var browsedId by rememberSaveable(row.recording.key) { mutableStateOf(selectedProfile.id) }
+    var requestedId by rememberSaveable(row.recording.key) { mutableStateOf<String?>(null) }
+    var followRequest by rememberSaveable(row.recording.key) { mutableStateOf(false) }
+    val browsed = remember(browsedId, selectedProfile) {
+        TranscriptionProfile.ALL.firstOrNull { it.id == browsedId } ?: selectedProfile
+    }
+    val requestedProfile = remember(requestedId, browsed) {
+        TranscriptionProfile.ALL.firstOrNull { it.id == requestedId } ?: browsed
+    }
+    fun request(profile: TranscriptionProfile) {
+        browsedId = selection?.profile?.id ?: browsedId
+        requestedId = profile.id
+        followRequest = true
+        onTranscribe(profile)
+    }
     var loaded by remember(row.recording.key) { mutableStateOf(false) }
     val backDescription = stringResource(R.string.back)
     val menuDescription = stringResource(R.string.menu)
-    val workInfos = localWorkInfos + cloudWorkInfos
-    val workTag: (TranscriptionProfile) -> String = { profile ->
-        if (profile.model.isLocal) {
-            TranscriptionWorker.recordingTag(row.recording.key, profile)
-        } else {
-            CloudTranscriptionWorker.recordingTag(row.recording.key, profile)
-        }
+    val relevantWork = remember(row.recording.key, localWorkInfos, cloudWorkInfos) {
+        row.recording.workForAllProfiles(localWorkInfos, cloudWorkInfos)
     }
-    val relevantWork = workInfos.filter { info ->
-        TranscriptionProfile.ALL.any { profile ->
-            workTag(profile) in info.tags
-        }
-    }
-    val activeWork = relevantWork.lastOrNull {
-        it.state == WorkInfo.State.RUNNING ||
-            it.state == WorkInfo.State.ENQUEUED ||
-            it.state == WorkInfo.State.BLOCKED
-    }
-    val activeProfile = activeWork?.let { info ->
+    val activeProfile = relevantWork.activeWork()?.let { info ->
         TranscriptionProfile.ALL.firstOrNull { profile ->
-            workTag(profile) in info.tags
+            profile.workTag(row.recording.key) in info.tags
         }
     }
-    val requestedError = (requestedProfile ?: selectedProfile).let { profile ->
-        relevantWork.filter { workTag(profile) in it.tags }.latestFinished()?.outputData?.getString(
+    val requestedError = requestedProfile.let { profile ->
+        val tag = profile.workTag(row.recording.key)
+        relevantWork.filter { tag in it.tags }.latestFinished()?.outputData?.getString(
             if (profile.model.isLocal) {
                 TranscriptionWorker.KEY_ERROR
             } else {
@@ -759,28 +814,29 @@ private fun TranscriptScreen(
         )
     }
 
-    LaunchedEffect(row.recording.key, localWorkInfos, cloudWorkInfos, requestedProfile) {
-        transcripts = readTranscripts(row.recording.key)
-        val selectedExists = transcripts.keys.any { it.id == selectedProfileId }
-        if (!selectedExists) {
-            selectedProfileId = transcripts.keys.firstOrNull { it == selectedProfile }?.id
-                ?: transcripts.keys.firstOrNull()?.id
-                ?: selectedProfile.id
-        }
-        requestedProfile?.takeIf { it in transcripts }?.let {
-            selectedProfileId = it.id
-            requestedProfile = null
+    val preferred = if (followRequest) requestedProfile else browsed
+    LaunchedEffect(row.recording.key, relevantWork, preferred, browsed) {
+        selection = try {
+            readSelection(row.recording.key, preferred, browsed)
+        } catch (_: IOException) {
+            null
         }
         loaded = true
     }
-    val visibleProfile = transcripts.keys.firstOrNull { it.id == selectedProfileId }
-    val transcript = visibleProfile?.let(transcripts::get)
+    val displayed = selection
+    val transcript = displayed?.text
     val languageOptions = TranscriptionLanguage.entries
         .filter(selectedProfile.model::supports)
         .filterNot { it == selectedProfile.language }
     val selectedModelConfigured = selectedProfile.model.isLocal ||
         selectedProfile.model.provider in configuredProviders
 
+    pendingUpload?.let { pending ->
+        ConfirmUpload(pending, onDismiss = { pendingUpload = null }) {
+            pendingUpload = null
+            request(pending.profile)
+        }
+    }
     if (languageDialogOpen) {
         AlertDialog(
             onDismissRequest = { languageDialogOpen = false },
@@ -791,9 +847,12 @@ private fun TranscriptScreen(
                         TextButton(
                             onClick = {
                                 val profile = selectedProfile.copy(language = language)
-                                requestedProfile = profile
-                                onTranscribe(profile)
                                 languageDialogOpen = false
+                                if (profile.model.isLocal) {
+                                    request(profile)
+                                } else {
+                                    pendingUpload = CloudConfirmation(row.recording, profile)
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -815,7 +874,7 @@ private fun TranscriptScreen(
             onDismissRequest = { cloudDialogOpen = false },
             title = { Text(stringResource(R.string.cloud_transcription)) },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(stringResource(R.string.cloud_upload_notice))
                     Spacer(Modifier.height(8.dp))
                     TranscriptionModel.entries.filter { model ->
@@ -826,9 +885,8 @@ private fun TranscriptScreen(
                         val profile = TranscriptionProfile(model, language)
                         TextButton(
                             onClick = {
-                                requestedProfile = profile
-                                onTranscribe(profile)
                                 cloudDialogOpen = false
+                                pendingUpload = CloudConfirmation(row.recording, profile)
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -910,7 +968,7 @@ private fun TranscriptScreen(
     ) { padding ->
         when {
             !loaded -> CenteredProgress(padding)
-            transcript == null -> CenteredMessage(
+            displayed == null -> CenteredMessage(
                 stringResource(R.string.transcript_read_failed),
                 stringResource(R.string.back),
                 padding,
@@ -921,7 +979,7 @@ private fun TranscriptScreen(
                     .fillMaxSize()
                     .padding(padding),
             ) {
-                if (transcripts.size > 1) {
+                if (displayed.available.size > 1) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -932,17 +990,18 @@ private fun TranscriptScreen(
                         Spacer(Modifier.weight(1f))
                         Box {
                             TextButton(onClick = { sourceMenuOpen = true }) {
-                                Text(sourceName(visibleProfile))
+                                Text(sourceName(displayed.profile))
                             }
                             DropdownMenu(
                                 expanded = sourceMenuOpen,
                                 onDismissRequest = { sourceMenuOpen = false },
                             ) {
-                                transcripts.keys.forEach { profile ->
+                                displayed.available.forEach { profile ->
                                     DropdownMenuItem(
                                         text = { Text(sourceName(profile)) },
                                         onClick = {
-                                            selectedProfileId = profile.id
+                                            browsedId = profile.id
+                                            followRequest = false
                                             sourceMenuOpen = false
                                         },
                                     )
@@ -963,7 +1022,8 @@ private fun TranscriptScreen(
                     )
                 } else if (requestedError != null) {
                     Text(
-                        requestedError,
+                        if (requestedProfile == displayed.profile) requestedError
+                        else sourceName(requestedProfile) + "\n" + requestedError,
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
@@ -971,7 +1031,7 @@ private fun TranscriptScreen(
                 }
                 SelectionContainer(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = transcript.orEmpty(),
+                        text = displayed.text,
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())

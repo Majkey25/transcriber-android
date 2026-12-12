@@ -56,6 +56,35 @@ class TranscriptionAdmissionsStoreTest {
     }
 
     @Test
+    fun `losing a legacy folder before migration still requires a baseline on reselection`() {
+        val tree = Uri.parse("content://test/tree/recordings")
+        val folders = FolderStore(context)
+        folders.save(tree)
+        folders.clear()
+        assertEquals(null, FolderStore(context).load())
+
+        // The folder picker initializes admission history before saving the selected URI.
+        TranscriptionAdmissions(context).initialize()
+        FolderStore(context).save(tree)
+        val store = TranscriptionAdmissions(context)
+        store.baseline(listOf(recording(1)))
+        for (profile in listOf(local, cloud)) {
+            assertTrue(store.contains(recording(1), profile))
+            assertFalse(store.contains(recording(2), profile))
+        }
+    }
+
+    @Test
+    fun `clearing an empty selection does not suppress the first recordings on a new install`() {
+        FolderStore(context).clear()
+        val store = TranscriptionAdmissions(context)
+        store.initialize()
+        FolderStore(context).save(Uri.parse("content://test/tree/recordings"))
+        store.baseline(listOf(recording(1)))
+        assertFalse(store.contains(recording(1), local))
+    }
+
+    @Test
     fun `history without a selected folder also requires a baseline without changing legacy transcripts`() {
         val original = recording(1)
         TranscriptStore(context).write(original.key, "Původní přepis.", local)

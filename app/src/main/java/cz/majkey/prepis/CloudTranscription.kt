@@ -24,7 +24,9 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONException
 import org.json.JSONObject
+import org.json.JSONTokener
 
 enum class CloudProvider(val id: String) {
     GROQ("groq"),
@@ -59,10 +61,40 @@ internal fun safeUploadName(name: String): String {
     return "${stem.take(MAX_UPLOAD_NAME_LENGTH - M4A_EXTENSION.length).ifBlank { "recording" }}$M4A_EXTENSION"
 }
 
-internal fun parseCloudText(body: String): String = JSONObject(body)
-    .optString("text")
-    .trim()
-    .also { require(it.isNotEmpty()) { "Provider returned an empty transcript" } }
+private fun parseTranscriptResponse(body: String): JSONObject {
+    val input = JSONTokener(body.trimEnd(' ', '\t', '\r', '\n'))
+    val response = try {
+        JSONObject(input)
+    } catch (_: JSONException) {
+        null
+    }
+    require(response != null && !input.more()) { "The provider returned an invalid transcript response" }
+    return response
+}
+
+internal fun parseCloudText(body: String): String {
+    val text = parseTranscriptResponse(body).opt("text")
+    require(text is String && text.isNotBlank()) { "The provider returned an empty or invalid transcript" }
+    return text.trim()
+}
+
+internal fun parseGeminiText(body: String): String {
+    val candidate = parseTranscriptResponse(body).optJSONArray("candidates")?.optJSONObject(0)
+        ?: throw IOException("Gemini returned no transcript")
+    if (candidate.opt("finishReason") != "STOP") {
+        throw IOException("Gemini did not finish the transcript. Try a shorter recording or another model.")
+    }
+    val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+        ?: throw IOException("Gemini returned no transcript")
+    return buildList {
+        for (index in 0 until parts.length()) {
+            val part = parts.optJSONObject(index) ?: throw IOException("Gemini returned an invalid transcript")
+            if (part.optBoolean("thought")) continue
+            val text = part.opt("text") as? String ?: throw IOException("Gemini returned an invalid transcript")
+            if (text.isNotBlank()) add(text.trim())
+        }
+    }.joinToString("\n\n").ifBlank { throw IOException("Gemini returned an empty transcript") }
+}
 
 private const val MAX_UPLOAD_NAME_LENGTH = 120
 private const val M4A_EXTENSION = ".m4a"

@@ -221,20 +221,6 @@ internal class CloudClient(private val resolver: ContentResolver) {
         deleteCloudFile(request)
     }
 
-    private fun parseGeminiText(body: String): String {
-        val candidates = JSONObject(body).optJSONArray("candidates")
-            ?: throw IOException("Gemini returned no transcript")
-        val parts = candidates.optJSONObject(0)
-            ?.optJSONObject("content")
-            ?.optJSONArray("parts")
-            ?: throw IOException("Gemini returned no transcript")
-        return buildList {
-            for (index in 0 until parts.length()) {
-                parts.optJSONObject(index)?.optString("text")?.trim()?.takeIf(String::isNotEmpty)?.let(::add)
-            }
-        }.joinToString("\n\n").ifBlank { throw IOException("Gemini returned an empty transcript") }
-    }
-
     private fun parseGeminiFile(json: JSONObject): GeminiFile = GeminiFile(
         name = validateGeminiFileName(json.getString("name")),
         uri = json.getString("uri"),

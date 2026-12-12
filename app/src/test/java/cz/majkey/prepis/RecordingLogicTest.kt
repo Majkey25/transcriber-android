@@ -19,6 +19,7 @@ class RecordingLogicTest {
     fun `recording key changes when source metadata changes`() {
         val original = recordingKey("content://recordings/1", 1_024, 100)
 
+        assertEquals("5d8db8156181d437d895a9c4bb565ff4cfd9e6f7a12b416a7b1144b4f5af01e7", original)
         assertEquals(original, recordingKey("content://recordings/1", 1_024, 100))
         assertNotEquals(original, recordingKey("content://recordings/1", 2_048, 100))
         assertNotEquals(original, recordingKey("content://recordings/1", 1_024, 101))

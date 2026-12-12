@@ -1,5 +1,6 @@
 package cz.majkey.prepis
 
+import android.content.ContentResolver
 import android.content.Context
 import android.database.sqlite.SQLiteException
 import android.net.Uri
@@ -40,7 +41,7 @@ fun isM4a(name: String): Boolean = name.endsWith(".m4a", ignoreCase = true)
 fun recordingKey(uri: String, size: Long, lastModified: Long): String =
     MessageDigest.getInstance("SHA-256")
         .digest("$uri\n$size\n$lastModified".toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
+        .toHexString()
 
 internal fun Recording.admissionTag(profile: TranscriptionProfile): String =
     "source-${recordingKey(uri.toString(), 0, 0)}-${profile.id}"
@@ -113,17 +114,27 @@ class FolderStore(context: Context) {
 
     fun load(): Uri? = preferences.getString(KEY_FOLDER_URI, null)?.let(Uri::parse)
 
+    internal fun hasSelectionHistory(): Boolean =
+        preferences.contains(KEY_FOLDER_URI) || preferences.getBoolean(KEY_FOLDER_REMOVED, false)
+
     fun save(uri: Uri) {
         preferences.edit { putString(KEY_FOLDER_URI, uri.toString()) }
     }
 
     fun clear() {
-        preferences.edit { remove(KEY_FOLDER_URI) }
+        if (!preferences.contains(KEY_FOLDER_URI)) return
+        // A permission failure can precede the first scan after an upgrade.
+        // Forget the URI without making the installation look new.
+        preferences.edit {
+            putBoolean(KEY_FOLDER_REMOVED, true)
+            remove(KEY_FOLDER_URI)
+        }
     }
 
     private companion object {
         const val PREFERENCES_NAME = "folder"
         const val KEY_FOLDER_URI = "uri"
+        const val KEY_FOLDER_REMOVED = "folder_removed"
     }
 }
 
@@ -137,7 +148,17 @@ class RecordingScanner(context: Context) {
         )
         val recordings = mutableListOf<Recording>()
 
-        resolver.query(childrenUri, PROJECTION, null, null, null)?.use { cursor ->
+        val children = resolver.query(childrenUri, PROJECTION, null, null, null)
+            ?: throw IOException("Folder query failed")
+        children.use { cursor ->
+            // A partial upgrade inventory would make omitted recordings eligible for automatic upload.
+            val extras = cursor.extras
+            val expectedRows = cursor.count
+            if (extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+                extras.getCharSequence(DocumentsContract.EXTRA_ERROR) != null ||
+                extras.getInt(ContentResolver.EXTRA_TOTAL_COUNT, -1) > expectedRows
+            ) throw IOException("Incomplete folder listing")
+
             val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val sizeIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
@@ -146,9 +167,12 @@ class RecordingScanner(context: Context) {
             var rows = 0
             while (cursor.moveToNext()) {
                 if (++rows > MAX_FOLDER_DOCUMENTS) throw RecordingScanLimitException()
-                val name = cursor.getString(nameIndex) ?: continue
+                val name = cursor.getString(nameIndex)
+                if (name.isNullOrBlank()) throw IOException("Missing document name")
                 if (!isM4a(name)) continue
-                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(idIndex))
+                val id = cursor.getString(idIndex)
+                if (id.isNullOrBlank()) throw IOException("Missing recording ID")
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
                 if (name.length > 512 || uri.toString().length > 2_048) {
                     throw RecordingScanLimitException()
                 }
@@ -160,6 +184,7 @@ class RecordingScanner(context: Context) {
                     lastModified = cursor.getLong(modifiedIndex).coerceAtLeast(0),
                 )
             }
+            if (rows != expectedRows) throw IOException("Incomplete folder listing")
         }
 
         return recordings.distinctBy(Recording::uri).sortedByDescending(Recording::lastModified)
@@ -179,6 +204,14 @@ internal const val MAX_FOLDER_DOCUMENTS = 10_000
 
 internal class RecordingScanLimitException : IOException()
 
+internal data class TranscriptSelection(
+    val available: List<TranscriptionProfile>,
+    val profile: TranscriptionProfile,
+    val text: String,
+)
+
+internal data class TranscriptKeys(val all: Set<String>, val selected: Set<String>)
+
 class TranscriptStore internal constructor(private val directory: File) {
     constructor(context: Context) : this(context.filesDir.resolve("transcripts"))
 
@@ -188,17 +221,34 @@ class TranscriptStore internal constructor(private val directory: File) {
     fun read(key: String, profile: TranscriptionProfile): String? =
         profileFiles(key, profile).firstOrNull(File::isFile)?.readText(Charsets.UTF_8)
 
-    fun readAll(key: String): Map<TranscriptionProfile, String> = buildMap {
-        for (profile in TranscriptionProfile.ALL) {
-            read(key, profile)?.let { put(profile, it) }
-        }
+    internal fun readSelection(
+        key: String,
+        preferred: TranscriptionProfile,
+        default: TranscriptionProfile,
+    ): TranscriptSelection? {
+        val available = TranscriptionProfile.ALL.filter { exists(key, it) }
+        val profile = preferred.takeIf { it in available } ?: default.takeIf { it in available }
+            ?: available.firstOrNull() ?: return null
+        val text = read(key, profile) ?: return null
+        return TranscriptSelection(available, profile, text)
     }
 
-    fun keysWithTranscripts(): Set<String> = directory.listFiles().orEmpty().asSequence()
-        .filter { it.name.endsWith(".txt") && it.isFile }
-        // Recording keys are SHA-256 hex; a hyphen starts the profile suffix.
-        .map { it.name.removeSuffix(".txt").substringBefore('-') }
-        .toSet()
+    internal fun keysWithTranscripts(profile: TranscriptionProfile): TranscriptKeys? {
+        val files = directory.listFiles() ?: return if (directory.exists()) null else TranscriptKeys(emptySet(), emptySet())
+        val all = mutableSetOf<String>()
+        val selected = mutableSetOf<String>()
+        for (file in files) {
+            val name = file.name
+            if (!name.endsWith(".txt") || !file.isFile) continue
+            // Recording keys are SHA-256 hex. A hyphen starts the profile suffix.
+            val key = name.removeSuffix(".txt").substringBefore('-')
+            all.add(key)
+            if (name == transcriptFileName(key, profile) || name == legacyTranscriptFileName(key, profile)) {
+                selected.add(key)
+            }
+        }
+        return TranscriptKeys(all, selected)
+    }
 
     fun delete(key: String, profile: TranscriptionProfile): Boolean =
         profileFiles(key, profile).all { !it.exists() || it.delete() }

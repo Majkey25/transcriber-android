@@ -69,8 +69,39 @@ class CloudLogicTest {
     @Test
     fun `cloud JSON response returns nonblank text only`() {
         assertEquals("Dobrý den.", parseCloudText("""{"text":"  Dobrý den.  "}"""))
-        assertFailsWith<IllegalArgumentException> { parseCloudText("""{"text":" "}""") }
-        assertFailsWith<IllegalArgumentException> { parseCloudText("{}") }
+        for (body in listOf("{}", """{"text":" "}""", """{"text":null}""", """{"text":{"error":true}}""")) {
+            assertFailsWith<IllegalArgumentException> { parseCloudText(body) }
+        }
+    }
+
+    @Test
+    fun `the response must contain one complete JSON object`() {
+        assertEquals("End.", parseCloudText("{\"text\":\"End.\"}\r\n"))
+        assertFailsWith<IllegalArgumentException> { parseCloudText("""{"text":"Partial"}{"error":true}""") }
+        val error = assertFailsWith<IllegalArgumentException> { parseCloudText("""{"text":"Private"""") }
+        assertFalse(error.message.orEmpty().contains("Private"))
+    }
+
+    @Test
+    fun `unfinished Gemini candidates cannot supply a replacement transcript`() {
+        val content = """{"parts":[{"text":"Partial"}]}"""
+        for (reason in listOf("MAX_TOKENS", "SAFETY")) {
+            val body = """{"candidates":[{"finishReason":"$reason","content":$content}]}"""
+            assertFailsWith<IOException> { parseGeminiText(body) }
+        }
+        assertFailsWith<IOException> { parseGeminiText("""{"candidates":[{"content":$content}]}""") }
+    }
+
+    @Test
+    fun `completed Gemini transcripts contain only the final text parts`() {
+        fun response(parts: String) =
+            """{"candidates":[{"finishReason":"STOP","content":{"parts":[$parts]}}]}"""
+
+        val thought = """{"thought":true,"text":"Notes"}"""
+        val answer = """{"text":" Dobrý den. "},{"text":"Second paragraph."}"""
+        assertEquals("Dobrý den.\n\nSecond paragraph.", parseGeminiText(response("$thought,$answer")))
+        assertFailsWith<IOException> { parseGeminiText(response(thought)) }
+        assertFailsWith<IOException> { parseGeminiText(response("""$answer,{"text":false}""")) }
     }
 
     @Test

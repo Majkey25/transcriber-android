@@ -17,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.junit.After
 import org.junit.Before
@@ -104,12 +105,53 @@ class TranscriptionRetryTest {
             assertEquals(RecordingStatus.DONE, row(profile, listOf(failed, work(WorkInfo.State.CANCELLED))).status)
             assertEquals(RecordingStatus.DONE, row(profile, listOf(work(WorkInfo.State.SUCCEEDED), failed)).status)
             assertEquals(RecordingStatus.DONE, row(profile, emptyList()).status)
-            assertTrue(recording.toRow(emptyList(), emptyList(), profile, emptySet(), false, true).hasTranscript)
+            assertTrue(recording.toRow(emptyList(), profile, emptySet(), false, true).hasTranscript)
         }
     }
 
+    @Test
+    fun `a pending upload needs the same file including its name and a configured provider`() {
+        val profile = TranscriptionProfile(TranscriptionModel.OPENAI_GPT_4O, TranscriptionLanguage.CZECH)
+        val confirmation = CloudConfirmation(recording, profile)
+        val providers = setOf(CloudProvider.OPENAI)
+        val renamed = recording.copy(name = "changed.m4a")
+        assertEquals(recording.key, renamed.key)
+        assertTrue(confirmation.isCurrent(listOf(recording.copy()), providers))
+        assertFalse(confirmation.isCurrent(listOf(renamed), providers))
+        assertFalse(confirmation.isCurrent(emptyList(), providers))
+        assertFalse(confirmation.isCurrent(listOf(recording), emptySet()))
+    }
+
+    @Test
+    fun `folder rows and detail isolate the recording while preserving retries across profiles`() {
+        val other = Recording(Uri.parse("content://test/other"), "other.m4a", 1, 1)
+        val local = TranscriptionProfile.LOCAL_CZECH
+        val cloud = TranscriptionProfile(TranscriptionModel.OPENAI_GPT_4O, TranscriptionLanguage.CZECH)
+        val store = TranscriptStore(context)
+        store.write(other.key, "Saved version", local)
+        val shared = TranscriptionWorker.GLOBAL_TAG
+        val tag = TranscriptionWorker.recordingTag(recording.key, local)
+        val queued = WorkInfo(UUID.randomUUID(), WorkInfo.State.ENQUEUED, setOf(shared, tag))
+        val running = WorkInfo(UUID.randomUUID(), WorkInfo.State.RUNNING, setOf(shared, tag),
+            progress = workDataOf(TranscriptionWorker.KEY_PHASE to TranscriptionWorker.PHASE_MODEL))
+        val otherLanguage = WorkInfo(UUID.randomUUID(), WorkInfo.State.ENQUEUED, setOf(shared,
+            TranscriptionWorker.recordingTag(other.key, TranscriptionProfile.DEFAULT)))
+        val uploading = WorkInfo(UUID.randomUUID(), WorkInfo.State.RUNNING, setOf(
+            CloudTranscriptionWorker.recordingTag(other.key, cloud)))
+        val jobs = listOf(running, otherLanguage, queued)
+        val uploads = listOf(uploading)
+        val files = listOf(other, recording)
+        val localRows = files.recordingRows(jobs, uploads, local, emptySet(), store)
+        assertEquals(listOf(RecordingStatus.DONE, RecordingStatus.MODEL), localRows.map { it.status })
+        val cloudRows = files.recordingRows(jobs, uploads, cloud, emptySet(), store)
+        assertEquals(listOf(RecordingStatus.TRANSCRIBING, RecordingStatus.SETUP), cloudRows.map { it.status })
+        assertTrue(cloudRows.first().hasTranscript)
+        assertEquals(listOf(otherLanguage, uploading), other.workForAllProfiles(jobs, uploads))
+        assertEquals(listOf(running, queued), recording.workForAllProfiles(jobs, uploads))
+    }
+
     private fun row(profile: TranscriptionProfile, work: List<WorkInfo>): RecordingRow = recording.toRow(
-        localWork = work, cloudWork = work, profile = profile, configured = emptySet(),
+        tagged = work, profile = profile, configured = emptySet(),
         hasTranscript = true, hasProfileTranscript = true,
     )
 }
