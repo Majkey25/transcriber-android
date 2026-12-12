@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.8 - 2026-12-12
+
+### Fixed
+
+- Reject incomplete cloud transcripts and partial folder scans.
+- Ask for confirmation again if a recording was renamed before a manual upload.
+- Keep saved versions available when a retry fails and explain how to restore lost folder access.
+- Match jobs to recordings in one pass so large recording lists refresh faster.
+
 ## 0.3.7 - 2026-10-23
 
 ### Fixed
