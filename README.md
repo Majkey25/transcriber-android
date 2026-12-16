@@ -6,6 +6,20 @@ selected independently in Settings.
 
 ## How it works
 
+For an offline session, finish the first local model download while connected. Then select **Local Smart** and try one short recording before queuing the rest.
+
+```mermaid
+flowchart TD
+    File["M4A in selected folder"] --> Queue["Sequential job queue"]
+    Queue --> Model{"Selected model"}
+    Model -->|Local Smart| Local["On-device recognition"]
+    Model -->|Cloud| Remote["Selected provider API"]
+    Local --> Version["Transcript for model and language"]
+    Remote --> Version
+```
+
+A cloud job needs the selected provider’s key and an upload within that provider’s limit. [TranscriptionWorker](app/src/main/java/cz/majkey/prepis/TranscriptionWorker.kt) coordinates jobs. [LocalTranscriptionClient](app/src/main/java/cz/majkey/prepis/LocalTranscriptionClient.kt) handles the on-device path.
+
 1. Choose the recordings folder once with the Android system picker.
 2. Select a model and language in Settings.
 3. Add the selected provider's API key, unless using the local model.
