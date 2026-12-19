@@ -145,3 +145,7 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 Source code is MIT licensed. Provider services, sherpa-onnx, and the model use
 their own terms.
+
+## Contributing
+
+Anyone can contribute. See [Contributing](CONTRIBUTING.md) for the fork-and-PR process and how to check your change.
