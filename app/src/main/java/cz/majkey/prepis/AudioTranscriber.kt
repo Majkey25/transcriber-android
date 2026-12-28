@@ -341,7 +341,7 @@ internal class PcmChunker(
         require(chunkSamples in 1..MAX_CHUNK_SAMPLES) { "Unsupported audio chunk size" }
     }
 
-    private var chunk = FloatArray(chunkSamples)
+    private var chunk: FloatArray? = null
     private var size = 0
 
     fun add(buffer: ByteBuffer, pcmEncoding: Int): List<FloatArray> {
@@ -353,26 +353,32 @@ internal class PcmChunker(
         val frameSize = bytesPerSample * channelCount
         if (buffer.remaining() % frameSize != 0) throw IOException("Incomplete PCM frame")
 
-        val complete = mutableListOf<FloatArray>()
+        var complete: MutableList<FloatArray>? = null
         while (buffer.hasRemaining()) {
-            var mixed = 0f
-            repeat(channelCount) {
-                mixed += when (pcmEncoding) {
-                    AudioFormat.ENCODING_PCM_16BIT -> buffer.short / 32_768f
-                    else -> buffer.float
+            // The codec may report a new format before delivering any samples.
+            val output = chunk ?: FloatArray(chunkSamples).also { chunk = it }
+            val frames = min(chunkSamples - size, buffer.remaining() / frameSize)
+            repeat(frames) {
+                var mixed = 0f
+                repeat(channelCount) {
+                    mixed += when (pcmEncoding) {
+                        AudioFormat.ENCODING_PCM_16BIT -> buffer.short / 32_768f
+                        else -> buffer.float
+                    }
                 }
+                output[size++] = (mixed / channelCount).coerceIn(-1f, 1f)
             }
-            chunk[size++] = (mixed / channelCount).coerceIn(-1f, 1f)
-            if (size == chunk.size) {
-                complete += chunk
-                chunk = FloatArray(chunkSamples)
+            if (size == chunkSamples) {
+                if (complete == null) complete = mutableListOf()
+                complete.add(output)
+                chunk = null
                 size = 0
             }
         }
-        return complete
+        return complete ?: emptyList()
     }
 
-    fun finish(): FloatArray? = if (size == 0) null else chunk.copyOf(size)
+    fun finish(): FloatArray? = chunk?.copyOf(size)
 }
 
 internal fun pcmChunkSamples(sampleRate: Int): Int {
