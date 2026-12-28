@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.9 - 2026-12-28
+
+### Changed
+
+- Local transcription now allocates each 25-second audio buffer only when decoded audio arrives. This avoids unused buffers during decoder setup and at the end of a full chunk.
+
 ## 0.3.8 - 2026-12-12
 
 ### Fixed

@@ -4,8 +4,11 @@ import android.media.AudioFormat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 
 class PcmChunkerTest {
     @Test
@@ -38,5 +41,26 @@ class PcmChunkerTest {
         assertEquals(0.5f, chunks[0][1], 0.0001f)
         assertEquals(-1f, chunks[1][0], 0.0001f)
         assertEquals(0.5f, chunks[1][1], 0.0001f)
+    }
+
+    @Test
+    fun `partial buffers reuse the empty result and completed chunks are independent`() {
+        val chunker = PcmChunker(channelCount = 1, chunkSamples = 3)
+        fun add(vararg samples: Float): List<FloatArray> {
+            val buffer = ByteBuffer.allocate(samples.size * Float.SIZE_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+            samples.forEach { buffer.putFloat(it) }
+            buffer.flip()
+            return chunker.add(buffer, AudioFormat.ENCODING_PCM_FLOAT)
+        }
+
+        assertNull(chunker.finish())
+        val first = add(0.5f)
+        assertEquals(0, first.size)
+        assertSame(first, add(-0.25f))
+        val complete = add(1.5f).single()
+        assertNull(chunker.finish())
+        assertContentEquals(floatArrayOf(0f, 0.75f, -1f), add(0f, 0.75f, -2f, 0.25f).single())
+        assertContentEquals(floatArrayOf(0.25f), chunker.finish())
+        assertContentEquals(floatArrayOf(0.5f, -0.25f, 1f), complete)
     }
 }
