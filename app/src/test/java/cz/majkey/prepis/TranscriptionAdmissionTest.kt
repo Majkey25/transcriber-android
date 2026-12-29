@@ -1,6 +1,7 @@
 package cz.majkey.prepis
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.annotation.SuppressLint
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
@@ -23,6 +24,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -93,6 +95,58 @@ class TranscriptionAdmissionTest {
         val new = Recording(Uri.parse("content://test/full/new"), "new.m4a", 1, 1)
         assertFailsWith<TranscriptionAdmissionLimitException> { TranscriptionQueue(context).enqueue(new, profile) }
         assertEquals(1, WorkManager.getInstance(context).getWorkInfosByTag(TranscriptionWorker.GLOBAL_TAG).get().size)
+    }
+
+    @Test
+    fun `known local folders read receipts in batches and recheck duplicate misses`() = runBlocking {
+        val local = TranscriptionProfile.LOCAL_CZECH
+        fun recording(id: Int) = Recording(Uri.parse("content://test/batch/$id"), "$id.m4a", 1, 1)
+        val legacy = (1..513).map(::recording)
+        FolderStore(context).save(Uri.parse("content://test/tree/recordings"))
+        val store = TranscriptionAdmissions(context)
+        store.baseline(legacy)
+        val exact = recording(514)
+        store.record(exact, local)
+        var opens = 0
+        val counted = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getDatabasePath(name: String): File {
+                if (name == "transcription-admissions.db") opens++
+                return super.getDatabasePath(name)
+            }
+        }
+        val queue = TranscriptionQueue(counted)
+        queue.enqueueMissing(legacy + exact, local)
+        // One baseline and at most three receipt batches for 514 known recordings.
+        assertTrue(opens in 1..4, "Opened admission history $opens times")
+        val manager = WorkManager.getInstance(context)
+        assertTrue(manager.getWorkInfosByTag(TranscriptionWorker.GLOBAL_TAG).get().isEmpty())
+
+        val saved = recording(515)
+        TranscriptStore(context).write(saved.key, "Saved", local)
+        val changed = Recording(saved.uri, saved.name, 2, 2)
+        val fresh = recording(516)
+        store.record(fresh, TranscriptionProfile.DEFAULT)
+        queue.enqueueMissing(listOf(exact, saved, changed) + legacy + fresh, local)
+        assertTrue(store.contains(saved, local))
+        val job = manager.getWorkInfosByTag(TranscriptionWorker.GLOBAL_TAG).get().single()
+        assertTrue(fresh.admissionTag(local) in job.tags)
+    }
+
+    @Test
+    fun `unreadable local receipt history stops a folder refresh before queueing work`() = runBlocking {
+        val local = TranscriptionProfile.LOCAL_CZECH
+        val known = Recording(Uri.parse("content://test/known"), "known.m4a", 1, 1)
+        val fresh = Recording(Uri.parse("content://test/fresh"), "fresh.m4a", 1, 1)
+        TranscriptionAdmissions(context).record(known, local)
+        val path = context.getDatabasePath("transcription-admissions.db").path
+        SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE).use {
+            it.execSQL("DROP TABLE receipts")
+        }
+        assertFailsWith<TranscriptionAdmissionStorageException> {
+            TranscriptionQueue(context).enqueueMissing(listOf(fresh, known), local)
+        }
+        assertTrue(WorkManager.getInstance(context).getWorkInfosByTag(TranscriptionWorker.GLOBAL_TAG).get().isEmpty())
     }
 
     @Test

@@ -153,8 +153,12 @@ class TranscriptionQueue(context: Context) {
         profile: TranscriptionProfile,
     ) {
         withTranscriptionAdmission { admissions.baseline(recordings) }
-        for (recording in recordings) {
-            enqueue(recording, profile, automatic = true)
+        if (recordings.isEmpty()) return
+        require(profile.model.isLocal) { "Local queue requires a local model" }
+        for (batch in recordings.asSequence().chunked(RECEIPT_BATCH_SIZE)) {
+            val missing = withTranscriptionAdmission { admissions.withoutReceipts(batch, profile) }
+            // Receipts are permanent, but another caller may admit a miss before we reacquire the lock.
+            for (recording in missing) enqueue(recording, profile, automatic = true)
         }
     }
 
