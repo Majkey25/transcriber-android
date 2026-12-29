@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.10 - 2026-12-29
+
+### Changed
+
+- Reopening a local folder now checks up to 256 recording receipts at a time.
+  The queue rechecks each missing recording before adding work to avoid duplicates.
+
 ## 0.3.9 - 2026-12-28
 
 ### Changed
