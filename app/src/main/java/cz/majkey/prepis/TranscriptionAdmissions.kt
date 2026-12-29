@@ -14,6 +14,9 @@ internal class TranscriptionAdmissionStorageException(cause: Exception) :
 internal class TranscriptionAdmissionLimitException :
     IOException("Transcription admission history is full")
 
+// Leave room for the profile parameter and bound the URI strings held by each query.
+internal const val RECEIPT_BATCH_SIZE = 256
+
 /** Calls that admit work run under withTranscriptionAdmission. */
 internal class TranscriptionAdmissions(private val context: Context) {
     fun initialize() = access { Unit }
@@ -26,6 +29,22 @@ internal class TranscriptionAdmissions(private val context: Context) {
 
     fun contains(recording: Recording, profile: TranscriptionProfile): Boolean = access {
         migrationPending(it) || contains(it, recording.uri.toString(), profile.id)
+    }
+
+    fun withoutReceipts(
+        recordings: List<Recording>,
+        profile: TranscriptionProfile,
+    ): List<Recording> = access { database ->
+        require(recordings.size in 1..RECEIPT_BATCH_SIZE)
+        val uris = recordings.map { it.uri.toString() }
+        val placeholders = uris.joinToString(",") { "?" }
+        val known = database.rawQuery(
+            "SELECT uri FROM receipts WHERE uri IN ($placeholders) AND profile IN (?, '*')",
+            (uris + profile.id).toTypedArray(),
+        ).use { cursor ->
+            buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+        }
+        recordings.filterNot { it.uri.toString() in known }
     }
 
     fun record(recording: Recording, profile: TranscriptionProfile) = access {
