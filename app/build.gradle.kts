@@ -69,7 +69,7 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation(kotlin("test-junit"))
-    testImplementation("org.json:json:20260814")
+    testImplementation("org.json:json:20261213")
     testImplementation("org.robolectric:robolectric:4.18")
     testImplementation("androidx.work:work-testing:2.12.0")
 
